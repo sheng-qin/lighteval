@@ -21,11 +21,14 @@
 # SOFTWARE.
 
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from transformers import AutoTokenizer
 
+from lighteval.models.model_input import GenerationParameters
 from lighteval.models.vllm.vllm_model import VLLMModel, VLLMModelConfig
+from lighteval.tasks.requests import Doc
 
 
 class TestVLLMTokenizerCreation(unittest.TestCase):
@@ -60,3 +63,92 @@ class TestVLLMModelUseChatTemplate(unittest.TestCase):
 
                 self.assertEqual(model.use_chat_template, expected_result)
                 self.assertEqual(model.use_chat_template, model._tokenizer.chat_template is not None)
+
+
+class TestVLLMGenerativeBatching(unittest.TestCase):
+    def test_greedy_until_uses_per_request_sampling_params(self):
+        model = VLLMModel.__new__(VLLMModel)
+        model.config = VLLMModelConfig(
+            model_name="gpt2",
+            max_model_length=6,
+            generation_parameters=GenerationParameters(temperature=0.7),
+        )
+        model.use_chat_template = False
+        model.data_parallel_size = 1
+        model.tensor_parallel_size = 1
+        model._max_length = 6
+        model._add_special_tokens = False
+        model.prompt_manager = Mock()
+        model.prompt_manager.prepare_prompt.side_effect = lambda doc: doc.query
+
+        class DummyTokenizer:
+            def __call__(self, contexts, add_special_tokens):
+                return {
+                    "input_ids": [
+                        list(range(8)),
+                        list(range(100, 108)),
+                        list(range(200, 208)),
+                    ]
+                }
+
+        model._tokenizer = DummyTokenizer()
+
+        captured = {}
+
+        def fake_generate(inputs, sampling_params):
+            captured["inputs"] = inputs
+            captured["sampling_params"] = sampling_params
+            outputs = []
+            for index, (input_ids, params) in enumerate(zip(inputs, sampling_params)):
+                completions = [
+                    SimpleNamespace(text=f"sample-{index}-{sample_idx}", token_ids=[index, sample_idx])
+                    for sample_idx in range(params.n)
+                ]
+                outputs.append(SimpleNamespace(prompt_token_ids=input_ids, outputs=completions))
+            return outputs
+
+        model._generate = Mock(side_effect=fake_generate)
+
+        docs = [
+            Doc(
+                query="first",
+                choices=[""],
+                gold_index=0,
+                generation_size=1,
+                stop_sequences=["FIRST_STOP"],
+                use_logits=True,
+                num_samples=1,
+            ),
+            Doc(
+                query="second",
+                choices=[""],
+                gold_index=0,
+                generation_size=4,
+                stop_sequences=["SECOND_STOP"],
+                use_logits=False,
+                num_samples=2,
+            ),
+            Doc(
+                query="third",
+                choices=[""],
+                gold_index=0,
+                generation_size=None,
+                stop_sequences=["THIRD_STOP"],
+                use_logits=True,
+                num_samples=1,
+            ),
+        ]
+
+        responses = model._greedy_until(docs)
+
+        self.assertEqual(model._generate.call_count, 1)
+        self.assertEqual(captured["inputs"], [list(range(3, 8)), list(range(106, 108)), list(range(202, 208))])
+
+        per_request_params = captured["sampling_params"]
+        self.assertEqual([params.max_tokens for params in per_request_params], [1, 4, None])
+        self.assertEqual([params.stop for params in per_request_params], [["FIRST_STOP"], ["SECOND_STOP"], ["THIRD_STOP"]])
+        self.assertEqual([params.n for params in per_request_params], [1, 2, 1])
+        self.assertEqual([params.logprobs for params in per_request_params], [1, 0, 1])
+
+        self.assertEqual([response.text for response in responses], [["sample-0-0"], ["sample-1-0", "sample-1-1"], ["sample-2-0"]])
+        self.assertEqual([response.truncated_tokens_count for response in responses], [3, 6, 2])

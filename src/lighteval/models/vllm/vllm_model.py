@@ -31,7 +31,7 @@ import torch
 from pydantic import NonNegativeFloat, NonNegativeInt, PositiveInt
 from tqdm import tqdm
 
-from lighteval.data import GenerativeTaskDataset, LoglikelihoodDataset
+from lighteval.data import LoglikelihoodDataset
 from lighteval.models.abstract_model import LightevalModel, ModelConfig
 from lighteval.models.model_output import ModelResponse
 from lighteval.models.utils import _simplify_name, uses_chat_template
@@ -308,6 +308,45 @@ class VLLMModel(LightevalModel):
         tokenizer.pad_token = tokenizer.eos_token
         return tokenizer
 
+    def _get_generative_max_new_tokens(self, doc: Doc) -> int | None:
+        return self.config.generation_parameters.max_new_tokens or doc.generation_size
+
+    def _build_generative_sampling_params(self, doc: Doc) -> SamplingParams:
+        sampling_params = SamplingParams(**self.config.generation_parameters.to_vllm_dict())
+        sampling_params.n = doc.num_samples
+        sampling_params.max_tokens = self._get_generative_max_new_tokens(doc)
+        sampling_params.stop = [] if self.use_chat_template else (doc.stop_sequences or [])
+        sampling_params.logprobs = int(doc.use_logits)
+
+        if doc.num_samples > 1 and sampling_params.temperature == 0:
+            raise ValueError(
+                "num_samples > 1 is not supported with temperature=0, please set temperature > 0 or use non sampling metrics."
+            )
+
+        return sampling_params
+
+    def _truncate_generative_input(
+        self, input_ids: list[int], max_new_tokens: int | None
+    ) -> tuple[list[int], int]:
+        if self.max_length is None:
+            return input_ids, 0
+
+        max_context_size = self.max_length if max_new_tokens is None else self.max_length - max_new_tokens
+        if max_context_size < 0:
+            logger.critical(
+                f"{max_context_size=} is less than 0, either reduce the max_new_tokens or increase model max length."
+            )
+            raise ValueError("Context size is less than 0.")
+
+        if len(input_ids) <= max_context_size:
+            return input_ids, 0
+
+        if max_context_size == 0:
+            return [], len(input_ids)
+
+        truncated_input_ids = input_ids[-max_context_size:]
+        return truncated_input_ids, len(input_ids) - len(truncated_input_ids)
+
     @cached(SamplingMethod.GENERATIVE)
     def greedy_until(
         self,
@@ -327,120 +366,77 @@ class VLLMModel(LightevalModel):
         self,
         docs: list[Doc],
     ) -> list[ModelResponse]:
-        dataset = GenerativeTaskDataset(requests=docs, num_dataset_splits=self.DATASET_SPLITS)
+        if len(docs) == 0:
+            return []
+
+        # Let vLLM schedule heterogeneous requests together by passing one
+        # SamplingParams object per prompt instead of pre-splitting by task-level
+        # generation settings.
+        contexts = [self.prompt_manager.prepare_prompt(doc) for doc in docs]
+        tokenized = self.tokenizer(contexts, add_special_tokens=self.add_special_tokens)
+        tokenized_inputs = tokenized["input_ids"]
+        inputs = []
+        sampling_params = []
+        truncated_tokens_counts = []
         results = []
 
-        for split in tqdm(
-            dataset.splits_iterator(),
-            total=dataset.num_dataset_splits,
-            desc="Splits",
-            position=0,
-            disable=False,  # self.disable_tqdm,
-        ):
-            # For chat models, generation stops with EOS token, so we don't need to specify stop tokens
-            if self.use_chat_template:
-                stop_tokens = []
-            else:
-                # NOTE: we are assuming all items in a batch behave similarly (same
-                # stop_tokens and max_tokens genrated) which is not necessarily
-                # the case! Because of that we only use batch size of 1
-                stop_tokens = split[0].stop_sequences or []
-
-            max_new_tokens = self.config.generation_parameters.max_new_tokens or split[0].generation_size
-            num_samples = split[0].num_samples
-
-            context = [self.prompt_manager.prepare_prompt(doc) for doc in split]
-            tokenized = self.tokenizer(context, add_special_tokens=self.add_special_tokens)
-
-            # The main question for this step is the following:
-            # Would we rather truncate the prompt to allow generation to go to max_new_tokens, at the risk
-            # of losing some meaning, or have some generations that are exceedingly short?
-            # The choice we go for here is to avoid truncating the prompt if we can, since it
-            # should have been managed by the prompt creator/few shot manager if requested by the user.
-            inputs = tokenized["input_ids"]
-            context_size = len(inputs[0])
-
-            # left truncate the inputs to the maximum length
-            if self.max_length is None:
-                logger.warning(
-                    "The model max_length was not set in the model arguments, so we cannot check if we need to truncate the context."
-                )
-            elif max_new_tokens is not None:
-                if context_size + max_new_tokens > self.max_length:
-                    logger.warning(
-                        f"{context_size + max_new_tokens=} which is greater than {self.max_length=}. Truncating context to {self.max_length - max_new_tokens} tokens."
-                    )
-                    context_size = self.max_length - max_new_tokens
-                    if context_size < 0:
-                        logger.critical(
-                            f"{context_size=} is less than 0, either reduce the max_new_tokens or increase model max length."
-                        )
-                        raise ValueError("Context size is less than 0.")
-                    inputs = [input[-context_size:] for input in inputs]
-            else:
-                if context_size > self.max_length:
-                    logger.warning(
-                        f"{context_size=} which is greater than {self.max_length=}. Truncating context to {self.max_length} tokens."
-                    )
-                    context_size = self.max_length
-                    inputs = [input[-context_size:] for input in inputs]
-
-            vllm_outputs = self._generate(
-                inputs=inputs,
-                max_new_tokens=max_new_tokens,
-                stop_tokens=stop_tokens,
-                returns_logits=False,
-                num_samples=num_samples,
+        if self.max_length is None:
+            logger.warning(
+                "The model max_length was not set in the model arguments, so we cannot check if we need to truncate the context."
             )
 
-            for i, vllm_output in enumerate(vllm_outputs):
-                output_token_ids = [outputs.token_ids for outputs in vllm_output.outputs]
-                result = [output.text for output in vllm_output.outputs]
-                input_token_ids = vllm_output.prompt_token_ids
+        for doc, input_ids in zip(docs, tokenized_inputs):
+            doc_sampling_params = self._build_generative_sampling_params(doc)
+            truncated_input_ids, truncated_tokens_count = self._truncate_generative_input(
+                input_ids=input_ids,
+                max_new_tokens=doc_sampling_params.max_tokens,
+            )
+            inputs.append(truncated_input_ids)
+            sampling_params.append(doc_sampling_params)
+            truncated_tokens_counts.append(truncated_tokens_count)
 
-                cur_response = ModelResponse(
-                    input=context[i],
-                    text=result,
-                    output_tokens=list(output_token_ids),
-                    input_tokens=input_token_ids,
-                )
-                results.append(cur_response)
+        truncated_requests = sum(truncated_tokens_count > 0 for truncated_tokens_count in truncated_tokens_counts)
+        if truncated_requests > 0:
+            logger.warning(
+                "Truncated %s/%s prompts to fit the model context window with per-request max_new_tokens.",
+                truncated_requests,
+                len(docs),
+            )
 
-        return dataset.get_original_order(results)
+        vllm_outputs = self._generate(inputs=inputs, sampling_params=sampling_params)
+
+        for i, vllm_output in enumerate(vllm_outputs):
+            output_token_ids = [outputs.token_ids for outputs in vllm_output.outputs]
+            result = [output.text for output in vllm_output.outputs]
+            input_token_ids = vllm_output.prompt_token_ids
+
+            cur_response = ModelResponse(
+                input=contexts[i],
+                text=result,
+                output_tokens=list(output_token_ids),
+                input_tokens=input_token_ids,
+                truncated_tokens_count=truncated_tokens_counts[i],
+            )
+            results.append(cur_response)
+
+        return results
 
     def _generate(
         self,
         inputs: list[list[int]],
-        max_new_tokens: Optional[int] = None,
-        stop_tokens: Optional[list[str]] = None,
-        returns_logits: Optional[bool] = False,
-        num_samples: int = 1,
-        generate: bool = True,
+        sampling_params: SamplingParams | list[SamplingParams],
     ) -> list:
         """Contains the actual logic of the generation."""
+        if len(inputs) == 0:
+            return []
 
-        if generate:
-            sampling_params = SamplingParams(**self.config.generation_parameters.to_vllm_dict())
-            sampling_params.n = num_samples
-            sampling_params.max_tokens = max_new_tokens
-            sampling_params.stop = stop_tokens
-            sampling_params.logprobs = 1 if returns_logits else 0
-            if num_samples > 1 and sampling_params.temperature == 0:
-                raise ValueError(
-                    "num_samples > 1 is not supported with temperature=0, please set temperature > 0 or use non sampling metrics."
-                )
-        else:
-            sampling_params = SamplingParams(
-                temperature=0.0,
-                prompt_logprobs=1,
-                max_tokens=1,
-                detokenize=False,
-            )
+        if isinstance(sampling_params, list) and len(sampling_params) != len(inputs):
+            raise ValueError("Length of inputs and sampling_params must match.")
 
         if self.data_parallel_size > 1:
 
-            @ray.remote(num_gpus=self.tensor_parallel_size)
-            def run_inference_one_model(model_args: dict, sampling_params: SamplingParams, requests):
+            @ray.remote(num_gpus=self.tensor_parallel_size)  # pragma: no cover - requires ray + GPUs
+            def run_inference_one_model(model_args: dict, sampling_params, requests):
                 llm = LLM(**model_args)
                 # Convert token IDs to TokensPrompt format for vLLM v0.15+
                 prompts = [{"prompt_token_ids": req} for req in requests]
@@ -448,9 +444,20 @@ class VLLMModel(LightevalModel):
 
             # dispatch requests to all self.data_parallel_size workers, in interleaved fashion
             # interleaved important to balance context lengths across workers
-            requests = [list(x) for x in distribute(self.data_parallel_size, inputs)]
-            inputs = ((self.model_args, sampling_params, req) for req in requests)
-            object_refs = [run_inference_one_model.remote(*x) for x in inputs]
+            requests_per_worker = [list(x) for x in distribute(self.data_parallel_size, inputs)]
+            if isinstance(sampling_params, list):
+                sampling_params_per_worker = [list(x) for x in distribute(self.data_parallel_size, sampling_params)]
+            else:
+                sampling_params_per_worker = [sampling_params for _ in range(self.data_parallel_size)]
+
+            worker_args = [
+                (self.model_args, worker_sampling_params, requests)
+                for requests, worker_sampling_params in zip(
+                    requests_per_worker, sampling_params_per_worker, strict=True
+                )
+                if requests
+            ]
+            object_refs = [run_inference_one_model.remote(*worker_arg) for worker_arg in worker_args]
             results = ray.get(object_refs)
             # Invoke ray.shutdown() to prevent hang-ups if subsequent calls required.
             ray.shutdown()
@@ -500,7 +507,13 @@ class VLLMModel(LightevalModel):
                     tokenized_continuations_batch.append(tokenized_continuation)
                     tokenized_contexts_batch.append(tokenized_context)
 
-            outputs = self._generate(inputs, generate=False)
+            sampling_params = SamplingParams(
+                temperature=0.0,
+                prompt_logprobs=1,
+                max_tokens=1,
+                detokenize=False,
+            )
+            outputs = self._generate(inputs, sampling_params=sampling_params)
 
             flat_index = 0
             for i, doc in enumerate(split):
