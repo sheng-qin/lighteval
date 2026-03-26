@@ -83,6 +83,7 @@ class PromptManager:
             message,
             tokenize=False,
             add_generation_prompt=True,
+            enable_thinking=True,
         )
 
     def prepare_prompt_api(self, doc: Doc) -> list[dict[str, str]]:
@@ -133,6 +134,7 @@ class PromptManager:
                 messages,
                 tokenize=False,
                 add_generation_prompt=True,
+                enable_thinking=True,
             )
 
         else:  # for apis

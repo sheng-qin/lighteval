@@ -63,7 +63,15 @@ def is_package_available(package: str | Requirement | Extra):
         if not package.specifier:
             return True
 
-        return installed in package.specifier
+        if installed in package.specifier:
+            return True
+
+        # Allow patched/dev vLLM builds when their base release matches the
+        # supported range expected by lighteval.
+        if package.name == "vllm" and (installed.is_prerelease or installed.local is not None):
+            return Version(installed.base_version) in package.specifier
+
+        return False
 
 
 @lru_cache()
